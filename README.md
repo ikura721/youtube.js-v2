@@ -1,3 +1,4 @@
+（yl-dlpっす）
 # ikura-tube API — yt-dlp版 /api/stream 試作
 
 `/api/stream` だけ yt-dlp に差し替えた版。search / details / channel は
