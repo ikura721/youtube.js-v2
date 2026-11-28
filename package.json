@@ -1,14 +1,1 @@
-{
-  "name": "ikura-tube-api",
-  "version": "1.0.0",
-  "description": "YouTube API for ikura-tube using youtubei.js",
-  "main": "index.js",
-  "scripts": {
-    "start": "node index.js"
-  },
-  "dependencies": {
-    "cors": "^2.8.5",
-    "express": "^4.19.2",
-    "youtubei.js": "^9.3.0"
-  }
-}
+{"dependencies":{"cors":"^2.8.5","express":"^4.19.2","youtubei.js":"^18.3.0"},"description":"YouTube API for ikura-tube using youtubei.js","main":"index.js","name":"ikura-tube-api","scripts":{"start":"node index.js"},"type":"module","version":"1.0.0"}
