@@ -1,1 +1,95 @@
-# youtube.js-videoplus
+# ikura-tube API — yt-dlp版 /api/stream 試作
+
+`/api/stream` だけ yt-dlp に差し替えた版。search / details / channel は
+youtubei.js 18.3.0 のまま（Render で動くことが確認済み）。
+
+## なぜ yt-dlp か
+
+Render の共有IPだと youtubei.js は YouTube から `LOGIN_REQUIRED`
+（Sign in to confirm you're not a bot）で streaming_data を空にされる。
+yt-dlp は POトークン生成（`--js-runtimes node`）とクッキーで
+これを回避できる見込みがある。2026-11-28 の検証では、yt-dlp なら
+`4uPCwfHYAlk` の itag 18 が見えた（youtubei.js では見えない）。
+
+ただし POトークンだけだと数回でIPが弾かれるため、
+安定動作にはクッキー（`YOUTUBE_COOKIES`）が要る。
+
+## ファイル
+
+- `index.js` — サーバー本体（Express）。`/api/stream` が yt-dlp を呼ぶ。
+- `package.json` — 依存関係は youtubei.js 版と同じ。
+- `render-build.sh` — Render のビルド時に yt-dlp バイナリを `./bin/` に落とす。
+- `render.yaml` — Blueprint 経由でデプロイする場合の定義。
+
+## 動かし方（ローカル）
+
+```bash
+npm install
+# yt-dlp が PATH に無ければ ./bin/ に置くか YT_DLP_PATH を指定
+#   例: YT_DLP_PATH=/usr/local/bin/yt-dlp
+# クッキーを使う場合（任意）:
+#   COOKIES_FILE=/path/to/youtube-cookies.txt
+PORT=3000 node index.js
+```
+
+確認コマンド：
+
+```bash
+curl "http://localhost:3000/health"
+curl "http://localhost:3000/api/stream?id=dQw4w9WgXcQ"
+curl "http://localhost:3000/api/stream?id=4uPCwfHYAlk&debug=1"
+```
+
+## ローカル検証結果（2026-11-28）
+
+- `dQw4w9WgXcQ` → 成功。itag 18・360p・googlevideo の URL が返った。
+- `4uPCwfHYAlk` → クッキー無しでは `bot_check`
+  （Sign in to confirm you're not a bot）で 404。
+  同じIPでも直後のリトライで通ることがあり、クッキー無しは不安定。
+- `/api/search` など youtubei.js 側はそのまま動く。
+- エラーの種類は `availableFormats.reason` で区別できる：
+  `bot_check` / `no_format_18` / `timeout` / `ytdlp_missing` / `ytdlp_error`。
+
+## Render へのデプロイ
+
+### 方法A：Blueprint（render.yaml）
+
+1. この内容をリポジトリに push する。
+2. Render ダッシュボード → New → Blueprint → リポジトリを選ぶ。
+3. `YOUTUBE_COOKIES` の値を聞かれるので入れる（無ければ空でも動くが不安定）。
+
+### 方法B：手動（既存サービスを作り直す場合）
+
+- Build Command: `npm install && bash render-build.sh`
+- Start Command: `node index.js`
+- 環境変数：
+  - `YT_DLP_PATH` = `./bin/yt-dlp`
+  - `YOUTUBE_COOKIES` = クッキー全文（Secret。任意だが推奨）
+
+## クッキーの用意の仕方
+
+1. できれば YouTube 用のサブアカウントを用意する（メインアカの
+   クッキーをサーバーに置くのは避けたいため）。
+2. ブラウザ拡張「Get cookies.txt LOCALLY」などで、ログイン済みの
+   YouTube（youtube.com）のクッキーを Netscape 形式でエクスポートする。
+3. 中身の全文を Render の環境変数 `YOUTUBE_COOKIES` に貼る。
+   （ファイルで渡したい場合は `COOKIES_FILE` にパスを指定）
+4. クッキーは期限切れになるので、動かなくなったら取り直す。
+
+## GAS 側の注意
+
+エンドポイントの契約（成功・失敗時の JSON の形）は youtubei.js 版と
+同じなので、GAS の `getStreamUrl` は変更なしで使える。
+ただし抽出は1本あたり数秒〜十数秒かかるので、現行の
+「5秒待って1回リトライ」では足りない。待ち時間を 30秒程度に
+伸ばすこと（`gas-and-frontend.js` の getStreamUrl を参照）。
+
+## 既知の制限
+
+- 遅い。1本あたり数秒〜十数秒。Render Free のコールドスタートも別途かかる。
+- クッキー無しだとボット判定で弾かれることがある（不安定）。
+- クッキーは期限切れになる（取り直しが必要）。
+- 同時実行は最大2本まで（`YT_DLP_MAX_CONCURRENT`）。超えたら 503 `busy`。
+- タイムアウトは 60秒（`YT_DLP_TIMEOUT_MS`）。
+- itag 18 が無い動画は 404 `no_format_18` になる。
+  その場合は Invidious 経由（`gas-invidious/`）がフォールバック候補。
