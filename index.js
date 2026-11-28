@@ -201,7 +201,13 @@ async function pick360pUrl(info) {
 function summarizeFormats(info) {
   const formats = info.streaming_data?.formats || [];
   const adaptive = info.streaming_data?.adaptive_formats || [];
+  const ps = info.playability_status || {};
   return {
+    // YouTubeがこの動画を再生可能と判断したかどうか。
+    // "OK" なのに formats が空なら、POトークン／SABR制限などで
+    // 再生データ自体を渡してもらえていない可能性が高い。
+    playabilityStatus: ps.status || null,
+    playabilityReason: ps.reason || null,
     progressive: formats.map((f) => ({
       itag: f.itag,
       qualityLabel: f.quality_label,
@@ -229,12 +235,15 @@ app.get('/api/stream', async (req, res) => {
 
     let lastSummary = null;
     let lastError = null;
+    // debug=1 の時に各クライアントの結果を出す（原因切り分け用）
+    const attempts = [];
 
     for (const client of clients) {
       try {
         const info = await yt.getBasicInfo(id, client);
         const { format, url } = await pick360pUrl(info);
         lastSummary = summarizeFormats(info);
+        attempts.push({ client, ok: true, ...lastSummary });
 
         if (format && url) {
           const body = {
@@ -251,17 +260,20 @@ app.get('/api/stream', async (req, res) => {
         console.log(`[stream] ${client}: no 360p url for ${id}`);
       } catch (e) {
         lastError = e;
+        attempts.push({ client, ok: false, error: String(e.message || e) });
         console.error(`[stream] ${client} failed for ${id}:`, e.message || e);
       }
     }
 
-    return res.status(404).json({
+    const body404 = {
       error: 'no_progressive_format',
       videoId: id,
       triedClients: clients,
       availableFormats: lastSummary,
       detail: lastError ? String(lastError.message || lastError) : undefined
-    });
+    };
+    if (req.query.debug === '1') body404.attempts = attempts;
+    return res.status(404).json(body404);
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: 'ストリーム取得エラー' });
