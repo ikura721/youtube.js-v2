@@ -50,6 +50,25 @@ curl "http://localhost:3000/api/stream?id=4uPCwfHYAlk&debug=1"
 - エラーの種類は `availableFormats.reason` で区別できる：
   `bot_check` / `no_format_18` / `timeout` / `ytdlp_missing` / `ytdlp_error`。
 
+## キャッシュ（2026-11-28 追加）
+
+`/api/stream` の成功結果（itag 18 の URL）を、サーバー内のメモリに
+videoId 単位でキャッシュする。同じ動画の2回目以降は yt-dlp を
+走らせずに即返す（レスポンスに `cached: true` が付く）。
+失敗はキャッシュしない。
+
+- TTL：`STREAM_CACHE_TTL_MS`（既定 3600000 = 1時間）。
+  googlevideo の URL の有効期限は約6時間なので1時間なら安全。
+- 上限：`STREAM_CACHE_MAX`（既定 200件）。超えたら一番古いのから捨てる。
+- `/health` に `cache: { entries, hits, misses, ttlMs }` が出る。
+- Render の無料枠は15分放置で寝るので、寝るとキャッシュは消える。
+  温まっている間のリピート再生に効く。
+- GAS 側の変更は不要（契約は同じ。`cached` は無視される）。
+
+ローカル検証（ダミーの yt-dlp で 2秒かかる設定）：
+1回目 2.02秒 → 2回目 0.0015秒・`cached: true`。
+`/health` の cache は entries: 2, hits: 1, misses: 2 になった。
+
 ## Render へのデプロイ
 
 ### 方法A：Blueprint（render.yaml）
