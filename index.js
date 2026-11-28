@@ -36,6 +36,11 @@ import { Innertube, UniversalCache, Platform } from 'youtubei.js';
 //   googlevideo の URL 自体の有効期限は約6時間なので、
 //   1時間なら期限切れの心配はほぼ無い。
 //   キャッシュはプロセス内メモリのみで、Render が寝ると消える。
+//
+// 2026-11-28 追加: yt-dlp は player_client=android,web で呼ぶ。
+//   android は POトークン不要で速く、ボット判定されたIPでも
+//   itag 18 が取れる。android でダメなら web（＋クッキー）に
+//   フォールバックする。詳細は README の「Androidクライアント」節。
 // ============================================================
 Platform.shim.eval = async (data) => {
   return new Function(data.output)();
@@ -278,7 +283,12 @@ async function getFormat18Url(videoId) {
   const args = [
     '--no-warnings',
     '--no-playlist',
-    '--js-runtimes', 'node', // POトークン生成に Node を使う
+    '--js-runtimes', 'node', // POトークン生成に Node を使う（web クライアント用）
+    '--extractor-args', 'youtube:player_client=android,web',
+    // android を先に試す：POトークン不要で速く、ボット判定されたIPでも
+    // itag 18 が取れる（2026-11-28 ローカル実測で約4.4〜4.9秒）。
+    // android で取れなければ web（＋クッキー）にフォールバックする。
+    // player_skip との併用は itag 18 が出なくなるので使わない。
     '--retries', '2',
     '--socket-timeout', '15',
     '-f', '18',

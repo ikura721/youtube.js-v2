@@ -50,6 +50,31 @@ curl "http://localhost:3000/api/stream?id=4uPCwfHYAlk&debug=1"
 - エラーの種類は `availableFormats.reason` で区別できる：
   `bot_check` / `no_format_18` / `timeout` / `ytdlp_missing` / `ytdlp_error`。
 
+## Androidクライアント（2026-11-28 追加）
+
+`/api/stream` は yt-dlp を `player_client=android,web` で呼ぶ。
+
+- **なぜ android か**：web クライアントは POトークン（正規アプリの証明）が
+  要る。yt-dlp は YouTube の JS を Node で実行してトークンを作る
+  （`--js-runtimes node`）ため、Render の 0.1 CPU では重く、
+  約27秒かかっていた。android は POトークン不要で、その工程を
+  スキップできる。yt-dlp のドキュメント上、POトークンを要求されるのは
+  web と web_music だけ。
+- **フォールバック**：android で取れなければ web（＋クッキー）に
+  フォールバックする。YouTube 側の仕様変更で android が使えなくなっても、
+  今までの動きに戻るだけ。
+- **実測（2026-11-28、ローカル）**：クッキー無し・ボット判定されたIPでも
+  dQw4w9WgXcQ・4uPCwfHYAlk・YJbUv8BIZRY の3本とも itag 18 が取れた
+  （約4.4〜4.9秒）。web クライアントは同じIPだと itag 18 が出ない。
+  取れた URL は HTTP 206・video/mp4 で実際に取得できることを確認。
+  `android,web` は 6.3秒。サーバー経由の実測では dQw4w9WgXcQ が 7.3秒、
+  4uPCwfHYAlk が 4.6秒で 200 が返った。
+- **注意**：`player_skip=webpage,configs` と組み合わせると逆に
+  itag 18 が出なくなるので使わない。Render での正確な秒数は
+  デプロイ後に実測すること（ローカルより遅い見込み）。
+  また yt-dlp のバージョンは `render-build.sh` が latest を落とすため
+  固定されていない。挙動が変わる場合はバージョンのピン留めを検討する。
+
 ## キャッシュ（2026-11-28 追加）
 
 `/api/stream` の成功結果（itag 18 の URL）を、サーバー内のメモリに
