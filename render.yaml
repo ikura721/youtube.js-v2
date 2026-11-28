@@ -1,0 +1,17 @@
+services:
+  # Blueprint 経由でデプロイする場合の定義。
+  # Render ダッシュボード → New → Blueprint → このリポジトリを選ぶ。
+  # YOUTUBE_COOKIES はデプロイ時に値を聞かれる（Secret）。
+  - type: web
+    name: ikura-tube-ytdlp
+    env: node
+    plan: free
+    buildCommand: npm install && bash render-build.sh
+    startCommand: node index.js
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: YT_DLP_PATH
+        value: ./bin/yt-dlp
+      - key: YOUTUBE_COOKIES
+        sync: false

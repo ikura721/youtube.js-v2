@@ -1,36 +1,87 @@
 import express from 'express';
 import cors from 'cors';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import { Innertube, UniversalCache, Platform } from 'youtubei.js';
 
 // ============================================================
-// 360p試作 — v18版
-// 元コード（youtubei.js 9.3.0）のままでは復号できないため、
-// youtubei.js を 18.3.0 に上げ、公式ドキュメント通りの
-// カスタムJS評価シムを入れてある。
-// https://ytjs.dev/guide/getting-started.html
+// ikura-tube API — yt-dlp版 /api/stream 試作
+// search / details / channel は youtubei.js 18.3.0 のまま。
+// /api/stream だけ yt-dlp に差し替えたもの。
+//
+// なぜ yt-dlp か:
+//   Render の共有IPだと youtubei.js は YouTube から
+//   LOGIN_REQUIRED（Sign in to confirm you're not a bot）で
+//   streaming_data を空にされる。yt-dlp は POトークン生成
+//   (--js-runtimes node) とクッキーでこれを回避できる見込み。
+//   2026-11-28 のローカル検証では、yt-dlp + --js-runtimes node で
+//   4uPCwfHYAlk の itag 18 が見えた（youtubei.js では見えない）。
+//   ただし POトークンだけだと数回でIPが弾かれるため、
+//   安定動作にはクッキー (YOUTUBE_COOKIES) が要る。
+//
+// GAS 側の契約は youtubei.js 版と同じ:
+//   成功: { videoId, client: 'YT-DLP', itag: 18,
+//           qualityLabel: '360p', mimeType, url }
+//   失敗: 404 { error: 'no_progressive_format', ... }
+// なので GAS の getStreamUrl は変更なしで使える。
+// ただし抽出は1本あたり数秒〜十数秒かかるので、
+// GAS 側の待ち時間（現行5秒＋1回リトライ）は伸ばすこと。
 // ============================================================
 Platform.shim.eval = async (data) => {
   return new Function(data.output)();
 };
 
 const app = express();
-// Railway / Render が自動で割り当てるポートを使う設定
 const PORT = process.env.PORT || 3000;
 
-// GASからの通信を許可する
 app.use(cors());
 
-let yt;
+// ---------- yt-dlp の在りか ----------
+// 優先順位: YT_DLP_PATH 環境変数 → ./bin/yt-dlp → PATH の yt-dlp
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const LOCAL_BIN = path.join(__dirname, 'bin', 'yt-dlp');
+const YT_DLP = process.env.YT_DLP_PATH
+  || (fs.existsSync(LOCAL_BIN) ? LOCAL_BIN : 'yt-dlp');
 
-// youtube.jsの初期化（元コードと同じ考え方）
+// ---------- クッキー ----------
+// YOUTUBE_COOKIES: Netscape 形式のクッキー全文を環境変数に入れる
+//   （Render のダッシュボードで Secret として設定する）
+// COOKIES_FILE: クッキーファイルのパス（ローカル用）
+// どちらも無ければクッキー無しで動く（POトークンのみ）。
+const COOKIES_PATH = path.join(__dirname, 'youtube-cookies.txt');
+let cookiesFile = null;
+if (process.env.YOUTUBE_COOKIES) {
+  fs.writeFileSync(COOKIES_PATH, process.env.YOUTUBE_COOKIES, 'utf8');
+  cookiesFile = COOKIES_PATH;
+  console.log('[yt-dlp] cookies from YOUTUBE_COOKIES env var');
+} else if (process.env.COOKIES_FILE && fs.existsSync(process.env.COOKIES_FILE)) {
+  cookiesFile = process.env.COOKIES_FILE;
+  console.log('[yt-dlp] cookies from COOKIES_FILE:', cookiesFile);
+} else if (fs.existsSync(COOKIES_PATH)) {
+  cookiesFile = COOKIES_PATH;
+  console.log('[yt-dlp] cookies from ./youtube-cookies.txt');
+} else {
+  console.log('[yt-dlp] no cookies configured (PO token only)');
+}
+
+// 起動時に yt-dlp のバージョンを確認（無ければ警告だけ出す）
+const execFileAsync = promisify(execFile);
+execFileAsync(YT_DLP, ['--version']).then(
+  ({ stdout }) => console.log('[yt-dlp] version:', stdout.trim()),
+  (e) => console.warn('[yt-dlp] not available at startup:', YT_DLP, e.code || e.message)
+);
+
+// ---------- youtubei.js（search / details / channel 用） ----------
+let yt;
 async function initYouTube() {
   yt = await Innertube.create({ cache: new UniversalCache(false) });
   console.log('youtube.js 初期化完了！');
 }
-
 initYouTube();
 
-// v18ではフィールド名が変わっているので、両対応の取り出しヘルパー
 function textOf(x) {
   if (!x) return '';
   if (typeof x === 'string') return x;
@@ -38,8 +89,6 @@ function textOf(x) {
   return '';
 }
 
-// LockupView の metadata_rows から author / views / published を取る
-// rows[0] = チャンネル名、rows[1] = [再生回数, 公開日時]
 function lockupMeta(item) {
   const rows = item.metadata?.metadata?.metadata_rows || [];
   const parts = (i) => rows[i]?.metadata_parts || [];
@@ -64,7 +113,6 @@ function lockupVideo(item, authorFallback) {
   };
 }
 
-// チャンネル全体から "4.56M subscribers" のような文字列を探す
 function findSubscribers(node, depth = 0) {
   if (depth > 12 || !node || typeof node !== 'object') return '';
   if (Array.isArray(node)) {
@@ -84,7 +132,7 @@ function findSubscribers(node, depth = 0) {
   return '';
 }
 
-// ① 検索 API（元コードの挙動を維持、v18のフィールド名に対応）
+// ① 検索 API（youtubei.js 版と同じ）
 app.get('/api/search', async (req, res) => {
   try {
     const query = req.query.q;
@@ -109,8 +157,7 @@ app.get('/api/search', async (req, res) => {
   }
 });
 
-// ② 動画詳細＆関連動画 API
-// v18では yt.getRelated が無いため、yt.getInfo の watch_next_feed を使う
+// ② 動画詳細＆関連動画 API（youtubei.js 版と同じ）
 app.get('/api/details', async (req, res) => {
   try {
     const id = req.query.id;
@@ -135,10 +182,7 @@ app.get('/api/details', async (req, res) => {
   }
 });
 
-// ③ チャンネル情報＆動画一覧 API
-// v18では subscriber_count / banner が metadata に無いため、
-// 登録者数はチャンネル全体から探し、バナーは無ければ空文字にする。
-// 動画一覧は長編（LockupView）のみに絞る（Shortsは別扱い）。
+// ③ チャンネル情報＆動画一覧 API（youtubei.js 版と同じ）
 app.get('/api/channel', async (req, res) => {
   try {
     const id = req.query.id;
@@ -169,120 +213,134 @@ app.get('/api/channel', async (req, res) => {
 });
 
 // ============================================================
-// ④ 360pストリーム取得 API（今回の試作で追加）
-//    Zernio(360p) の代わり。itag 18 = 360p MP4（音声付き）。
-//    720pは捨てる方針なので、itag 22 は探さない。
+// ④ 360pストリーム取得 API（yt-dlp版）
 //    GET /api/stream?id=dQw4w9WgXcQ
-//    成功: { videoId, client, itag, qualityLabel, mimeType, url }
-//    失敗: 404 { error: 'no_progressive_format', availableFormats: [...] }
-//    v18では decipher が非同期なので await する。
+//    成功: { videoId, client: 'YT-DLP', itag: 18,
+//            qualityLabel: '360p', mimeType, url }
+//    失敗: 404 { error: 'no_progressive_format',
+//                videoId, triedClients: ['YT-DLP'],
+//                availableFormats: { reason, ... } }
+//    debug=1 で attempts（stderr 末尾など）を出す。
 // ============================================================
 
-async function pick360pUrl(info) {
-  const formats = info.streaming_data?.formats || [];
-  // itag 18 を最優先。無ければ音声付きMP4のプログレッシブ形式を探す
-  const format =
-    formats.find((f) => f.itag === 18) ||
-    formats.find((f) => f.has_audio && f.has_video && (f.mime_type || '').includes('video/mp4'));
+const YT_DLP_TIMEOUT_MS = Number(process.env.YT_DLP_TIMEOUT_MS || 60000);
+// Render Free は 512MB / 1CPU なので同時実行を絞る
+const MAX_CONCURRENT = Number(process.env.YT_DLP_MAX_CONCURRENT || 2);
+let inFlight = 0;
 
-  if (!format) return { format: null, url: null };
+// 動画IDは11文字の英数・-・_のみ（コマンド注入対策も兼ねる）
+const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 
-  if (format.url) return { format, url: format.url };
+function tailLines(text, maxChars = 500) {
+  if (!text) return '';
+  const t = String(text);
+  return t.length > maxChars ? '...' + t.slice(-maxChars) : t;
+}
+
+async function getFormat18Url(videoId) {
+  const url = `https://www.youtube.com/watch?v=${videoId}`;
+  const args = [
+    '--no-warnings',
+    '--no-playlist',
+    '--js-runtimes', 'node', // POトークン生成に Node を使う
+    '--retries', '2',
+    '--socket-timeout', '15',
+    '-f', '18',
+    '--get-url',
+    url
+  ];
+  if (cookiesFile) args.unshift('--cookies', cookiesFile);
 
   try {
-    const url = await format.decipher(yt.session.player);
-    return { format, url: url || null };
+    const { stdout, stderr } = await execFileAsync(YT_DLP, args, {
+      timeout: YT_DLP_TIMEOUT_MS,
+      killSignal: 'SIGKILL',
+      maxBuffer: 1024 * 1024
+    });
+    const line = String(stdout).split('\n').find((l) => l.startsWith('https://'));
+    if (line && (line.includes('googlevideo.com') || line.includes('youtube.com'))) {
+      return { ok: true, url: line.trim(), stderr: tailLines(stderr) };
+    }
+    return { ok: false, kind: 'no_format_18', stderr: tailLines(stderr) };
   } catch (e) {
-    console.error('decipher failed:', e);
-    return { format, url: null };
+    const stderr = tailLines(e.stderr || '');
+    const msg = String(e.message || e);
+    if (e.code === 'ENOENT') {
+      return { ok: false, kind: 'ytdlp_missing', stderr: `yt-dlp not found: ${YT_DLP}` };
+    }
+    if (e.killed || msg.includes('ETIMEDOUT') || msg.includes('timed out')) {
+      return { ok: false, kind: 'timeout', stderr };
+    }
+    if (stderr.includes("Sign in to confirm you’re not a bot") ||
+        stderr.includes('Sign in to confirm you are not a bot')) {
+      return { ok: false, kind: 'bot_check', stderr };
+    }
+    if (stderr.includes('Requested format is not available') ||
+        stderr.includes('format is not available')) {
+      return { ok: false, kind: 'no_format_18', stderr };
+    }
+    return { ok: false, kind: 'ytdlp_error', stderr: stderr || msg };
   }
 }
 
-function summarizeFormats(info) {
-  const formats = info.streaming_data?.formats || [];
-  const adaptive = info.streaming_data?.adaptive_formats || [];
-  const ps = info.playability_status || {};
-  return {
-    // YouTubeがこの動画を再生可能と判断したかどうか。
-    // "OK" なのに formats が空なら、POトークン／SABR制限などで
-    // 再生データ自体を渡してもらえていない可能性が高い。
-    playabilityStatus: ps.status || null,
-    playabilityReason: ps.reason || null,
-    progressive: formats.map((f) => ({
-      itag: f.itag,
-      qualityLabel: f.quality_label,
-      mimeType: f.mime_type,
-      hasAudio: !!f.has_audio,
-      hasVideo: !!f.has_video,
-      hasUrl: !!f.url
-    })),
-    adaptiveCount: adaptive.length
-  };
-}
-
 app.get('/api/stream', async (req, res) => {
+  const id = req.query.id;
+  if (!id) return res.status(400).json({ error: '動画IDがありません' });
+  if (!VIDEO_ID_RE.test(String(id))) {
+    return res.status(400).json({ error: '動画IDの形式が正しくありません' });
+  }
+  if (inFlight >= MAX_CONCURRENT) {
+    return res.status(503).json({ error: 'busy', detail: 'yt-dlp 実行中です。少し待ってから試してください。' });
+  }
+
+  inFlight++;
+  const started = Date.now();
   try {
-    const id = req.query.id;
-    if (!id) return res.status(400).json({ error: '動画IDがありません' });
-    if (!yt) return res.status(503).json({ error: '初期化中です' });
+    const result = await getFormat18Url(String(id));
+    const elapsedMs = Date.now() - started;
 
-    // クライアントを順に試す。WEB → IOS → TV_EMBEDDED
-    // データセンターIPだとWEBはPOトークン / SABRで弾かれやすいため、
-    // 1つでダメでも次を試す。指定があればそれだけ試す。
-    // 例: /api/stream?id=xxx&client=IOS
-    const requestedClient = req.query.client ? String(req.query.client).toUpperCase() : null;
-    const clients = requestedClient ? [requestedClient] : ['WEB', 'IOS', 'TV_EMBEDDED'];
-
-    let lastSummary = null;
-    let lastError = null;
-    // debug=1 の時に各クライアントの結果を出す（原因切り分け用）
-    const attempts = [];
-
-    for (const client of clients) {
-      try {
-        const info = await yt.getBasicInfo(id, client);
-        const { format, url } = await pick360pUrl(info);
-        lastSummary = summarizeFormats(info);
-        attempts.push({ client, ok: true, ...lastSummary });
-
-        if (format && url) {
-          const body = {
-            videoId: id,
-            client,
-            itag: format.itag,
-            qualityLabel: format.quality_label || '360p',
-            mimeType: format.mime_type,
-            url
-          };
-          if (req.query.debug === '1') body.availableFormats = lastSummary;
-          return res.json(body);
-        }
-        console.log(`[stream] ${client}: no 360p url for ${id}`);
-      } catch (e) {
-        lastError = e;
-        attempts.push({ client, ok: false, error: String(e.message || e) });
-        console.error(`[stream] ${client} failed for ${id}:`, e.message || e);
+    if (result.ok) {
+      const body = {
+        videoId: id,
+        client: 'YT-DLP',
+        itag: 18,
+        qualityLabel: '360p',
+        mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+        url: result.url
+      };
+      if (req.query.debug === '1') {
+        body.availableFormats = { backend: 'yt-dlp', elapsedMs, cookies: !!cookiesFile };
       }
+      return res.json(body);
     }
 
     const body404 = {
       error: 'no_progressive_format',
       videoId: id,
-      triedClients: clients,
-      availableFormats: lastSummary,
-      detail: lastError ? String(lastError.message || lastError) : undefined
+      triedClients: ['YT-DLP'],
+      availableFormats: {
+        backend: 'yt-dlp',
+        reason: result.kind,
+        elapsedMs,
+        cookies: !!cookiesFile,
+        detail: result.stderr
+      }
     };
-    if (req.query.debug === '1') body404.attempts = attempts;
+    if (req.query.debug === '1') {
+      body404.attempts = [{ client: 'YT-DLP', ok: false, kind: result.kind, stderr: result.stderr }];
+    }
     return res.status(404).json(body404);
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: 'ストリーム取得エラー' });
+  } finally {
+    inFlight--;
   }
 });
 
 // 起きてるか確認用（Renderのコールドスタート確認にも使える）
 app.get('/health', (req, res) => {
-  res.json({ ok: true, ready: !!yt });
+  res.json({ ok: true, ready: !!yt, ytdlp: YT_DLP, cookies: !!cookiesFile, inFlight });
 });
 
 // サーバー起動
