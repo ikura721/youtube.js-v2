@@ -29,6 +29,13 @@ import { Innertube, UniversalCache, Platform } from 'youtubei.js';
 // なので GAS の getStreamUrl は変更なしで使える。
 // ただし抽出は1本あたり数秒〜十数秒かかるので、
 // GAS 側の待ち時間（現行5秒＋1回リトライ）は伸ばすこと。
+//
+// 2026-11-28 追加: 成功した URL はインメモリでキャッシュする
+//   （同じ動画の2回目以降は yt-dlp を走らせず即返す）。
+//   TTL は STREAM_CACHE_TTL_MS（既定1時間）。
+//   googlevideo の URL 自体の有効期限は約6時間なので、
+//   1時間なら期限切れの心配はほぼ無い。
+//   キャッシュはプロセス内メモリのみで、Render が寝ると消える。
 // ============================================================
 Platform.shim.eval = async (data) => {
   return new Function(data.output)();
@@ -228,6 +235,35 @@ const YT_DLP_TIMEOUT_MS = Number(process.env.YT_DLP_TIMEOUT_MS || 60000);
 const MAX_CONCURRENT = Number(process.env.YT_DLP_MAX_CONCURRENT || 2);
 let inFlight = 0;
 
+// ---------- ストリームURLのキャッシュ ----------
+// 成功した URL だけを videoId 単位で保持する。
+// 失敗はキャッシュしない（再試行できるように）。
+// Map は挿入順を保つので、上限を超えたら一番古いのを捨てる。
+const STREAM_CACHE_TTL_MS = Number(process.env.STREAM_CACHE_TTL_MS || 3600000); // 既定1時間
+const STREAM_CACHE_MAX = Number(process.env.STREAM_CACHE_MAX || 200);
+const streamCache = new Map(); // videoId -> { body, expiresAt }
+let cacheHits = 0;
+let cacheMisses = 0;
+
+function cacheGet(videoId) {
+  const entry = streamCache.get(videoId);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    streamCache.delete(videoId);
+    return null;
+  }
+  return entry.body;
+}
+
+function cacheSet(videoId, body) {
+  streamCache.set(videoId, { body, expiresAt: Date.now() + STREAM_CACHE_TTL_MS });
+  // 上限を超えたら一番古いものから捨てる
+  while (streamCache.size > STREAM_CACHE_MAX) {
+    const oldest = streamCache.keys().next().value;
+    streamCache.delete(oldest);
+  }
+}
+
 // 動画IDは11文字の英数・-・_のみ（コマンド注入対策も兼ねる）
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 
@@ -289,6 +325,17 @@ app.get('/api/stream', async (req, res) => {
   if (!VIDEO_ID_RE.test(String(id))) {
     return res.status(400).json({ error: '動画IDの形式が正しくありません' });
   }
+
+  // キャッシュがあれば yt-dlp を走らせずに即返す。
+  // 混雑時（503）でもキャッシュ済みの動画は返せるよう、
+  // busy 判定より先に見る。
+  const cachedBody = cacheGet(String(id));
+  if (cachedBody) {
+    cacheHits++;
+    return res.json({ ...cachedBody, cached: true });
+  }
+  cacheMisses++;
+
   if (inFlight >= MAX_CONCURRENT) {
     return res.status(503).json({ error: 'busy', detail: 'yt-dlp 実行中です。少し待ってから試してください。' });
   }
@@ -308,6 +355,9 @@ app.get('/api/stream', async (req, res) => {
         mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
         url: result.url
       };
+      // 成功だけキャッシュする。debug 出しはキャッシュに入れないよう、
+      // 先にコピーを保存してから debug 情報を足す。
+      cacheSet(String(id), { ...body });
       if (req.query.debug === '1') {
         body.availableFormats = { backend: 'yt-dlp', elapsedMs, cookies: !!cookiesFile };
       }
@@ -340,7 +390,10 @@ app.get('/api/stream', async (req, res) => {
 
 // 起きてるか確認用（Renderのコールドスタート確認にも使える）
 app.get('/health', (req, res) => {
-  res.json({ ok: true, ready: !!yt, ytdlp: YT_DLP, cookies: !!cookiesFile, inFlight });
+  res.json({
+    ok: true, ready: !!yt, ytdlp: YT_DLP, cookies: !!cookiesFile, inFlight,
+    cache: { entries: streamCache.size, hits: cacheHits, misses: cacheMisses, ttlMs: STREAM_CACHE_TTL_MS }
+  });
 });
 
 // サーバー起動
