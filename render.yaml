@@ -15,3 +15,22 @@ services:
         value: ./bin/yt-dlp
       - key: YOUTUBE_COOKIES
         sync: false
+
+  # WARP 版（Docker）。既存の Node サービスとは別サービスとして作る。
+  # 注意: 既存サービスはダッシュボードで手作りしたもの
+  # （名前 youtube-js-v2-yldlp）で、この Blueprint の ikura-tube-ytdlp と
+  # 同じものかは未確認。Blueprint を同期すると ikura-tube-ytdlp が
+  # 重複して作られる恐れがあるため、WARP 版はダッシュボードから
+  # 手動で作るのが安全（README の「方法C」を参照）。
+  - type: web
+    name: ikura-tube-warp
+    env: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: WARP_ENABLE
+        value: 'true'
+      - key: YOUTUBE_COOKIES
+        sync: false
