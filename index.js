@@ -343,6 +343,79 @@ app.get('/api/channel', async (req, res) => {
 });
 
 // ============================================================
+// トレンド取得 API（Invidious経由）
+//    GET /api/trending
+//    成功: { videos: [{ videoId, title, author, authorId,
+//            viewCount, publishedText, thumbnail, duration }],
+//            cached: true/false, source: 'invidious' }
+//    失敗: 502 { error: 'トレンド取得エラー' }
+//
+// なぜ Invidious か:
+//   youtubei.js の FEtrending は Render の IP だと 400、
+//   getHomeFeed はほぼ空、yt-dlp の trending ページ取得も
+//   接続拒否される。Invidious（choco）の /api/v1/trending
+//   だけが通る。region=JP で日本の急上昇を取る。
+//   ただし viewCount・publishedText は Invidious 側で
+//   0 や「0 秒前」になることが多いので、published（UNIX秒）
+//   から日付を自前で計算し、viewCount は 0 のまま返す
+//   （フロントは 0 の時は視聴回数を表示しない）。
+//   結果は 30 分キャッシュする（トレンドは変わりにくい）。
+// ============================================================
+const TRENDING_URL = 'https://yt.chocolatemoo53.com/api/v1/trending?region=JP';
+const TRENDING_CACHE_TTL_MS = 30 * 60 * 1000;
+let trendingCache = { at: 0, data: null };
+
+function relativeJa(unixSec) {
+  if (!unixSec) return '';
+  const diff = Date.now() / 1000 - unixSec;
+  if (diff < 0) return '';
+  if (diff < 3600) return Math.max(1, Math.floor(diff / 60)) + '分前';
+  if (diff < 86400) return Math.floor(diff / 3600) + '時間前';
+  const d = Math.floor(diff / 86400);
+  if (d < 30) return d + '日前';
+  const mo = Math.floor(d / 30);
+  if (mo < 12) return mo + 'か月前';
+  return Math.floor(mo / 12) + '年前';
+}
+
+function formatDuration(sec) {
+  sec = Math.floor(Number(sec) || 0);
+  if (!sec) return '';
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  const mm = String(m).padStart(2, '0'), ss = String(s).padStart(2, '0');
+  return h > 0 ? h + ':' + mm + ':' + ss : m + ':' + ss;
+}
+
+app.get('/api/trending', async (req, res) => {
+  try {
+    if (trendingCache.data && Date.now() - trendingCache.at < TRENDING_CACHE_TTL_MS) {
+      return res.json({ ...trendingCache.data, cached: true });
+    }
+    const r = await fetch(TRENDING_URL, { signal: AbortSignal.timeout(10000) });
+    if (!r.ok) throw new Error('invidious status ' + r.status);
+    const items = await r.json();
+    const videos = (Array.isArray(items) ? items : [])
+      .filter((v) => v && v.videoId && v.title)
+      .map((v) => ({
+        videoId: v.videoId,
+        title: v.title,
+        author: v.author || '',
+        authorId: v.authorId || '',
+        viewCount: Number(v.viewCount) || 0,
+        publishedText: relativeJa(v.published),
+        thumbnail: 'https://i.ytimg.com/vi/' + v.videoId + '/hqdefault.jpg',
+        duration: formatDuration(v.lengthSeconds)
+      }));
+    const body = { videos, cached: false, source: 'invidious' };
+    trendingCache = { at: Date.now(), data: body };
+    res.json(body);
+  } catch (error) {
+    console.error(error);
+    res.status(502).json({ error: 'トレンド取得エラー' });
+  }
+});
+
+// ============================================================
 // ④ 360pストリーム取得 API（yt-dlp版）
 //    GET /api/stream?id=dQw4w9WgXcQ
 //    成功: { videoId, client: 'YT-DLP', itag: 18,
