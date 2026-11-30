@@ -126,15 +126,44 @@ function textOf(x) {
   return '';
 }
 
+// "1.8B" / "2.5M" / "1.49K subscribers" / "165,094 views" / "161"
+// のような表示を数値に直す（K=千、M=百万、B=十億）。読めなければ 0。
+// フロントは parseInt で読むので、数値で返すと "2回" のような
+// 表示ズレ（"2.5B"→2）が無くなる。登録者数も同じ。
+function parseCount(str) {
+  if (typeof str === 'number') return str;
+  const m = String(str || '').replace(/,/g, '').match(/([\d.]+)\s*([KMB])?/i);
+  if (!m) return 0;
+  const n = parseFloat(m[1]);
+  if (isNaN(n)) return 0;
+  const mult = { K: 1e3, M: 1e6, B: 1e9 }[(m[2] || '').toUpperCase()] || 1;
+  return Math.round(n * mult);
+}
+
 function lockupMeta(item) {
   const rows = item.metadata?.metadata?.metadata_rows || [];
-  const parts = (i) => rows[i]?.metadata_parts || [];
+  const partsOf = (i) => rows[i]?.metadata_parts || [];
   const t = (p) => textOf(p?.text);
-  return {
-    author: t(parts(0)[0]) || '',
-    viewCount: t(parts(1)[0]) || '0',
-    publishedText: t(parts(1)[1]) || ''
-  };
+  // チャンネル名の部分にはチャンネルへのリンク（browseId）が付いている
+  const browseIdOf = (p) =>
+    p?.text?.endpoint?.payload?.browseId ||
+    p?.text?.runs?.[0]?.endpoint?.payload?.browseId || '';
+  let author = '', authorId = '';
+  const p0 = partsOf(0)[0];
+  if (p0) {
+    const id = browseIdOf(p0);
+    if (id) { author = t(p0); authorId = id; }
+  }
+  // 再生回数・日付は最後の行の末尾2つ（行の形は場所で違う）
+  const last = partsOf(rows.length - 1);
+  let viewCount = 0, publishedText = '';
+  if (last.length >= 2) {
+    viewCount = parseCount(t(last[last.length - 2]));
+    publishedText = t(last[last.length - 1]);
+  } else if (last.length === 1) {
+    viewCount = parseCount(t(last[0]));
+  }
+  return { author, authorId, viewCount, publishedText };
 }
 
 function lockupVideo(item, authorFallback) {
@@ -143,7 +172,7 @@ function lockupVideo(item, authorFallback) {
     videoId: item.content_id || item.id || item.video_id || '',
     title: textOf(item.metadata?.title) || 'タイトル不明',
     author: meta.author || authorFallback || '不明',
-    authorId: '',
+    authorId: meta.authorId || '',
     viewCount: meta.viewCount,
     publishedText: meta.publishedText,
     thumbnail: item.content_image?.image?.[0]?.url || ''
@@ -168,7 +197,7 @@ function mapSearchVideo(v) {
     title: textOf(v.title),
     author: v.author?.name || '不明',
     authorId: v.author?.id || v.author?.channel_id || '',
-    viewCount: textOf(v.view_count) || textOf(v.short_view_count) || '0',
+    viewCount: parseCount(textOf(v.view_count) || textOf(v.short_view_count)),
     publishedText: textOf(v.published) || '',
     thumbnail: v.thumbnails?.[0]?.url || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`
   };
@@ -275,7 +304,7 @@ app.get('/api/channel', async (req, res) => {
 
     res.json({
       author: title,
-      subCount: findSubscribers(channel) || '',
+      subCount: parseCount(findSubscribers(channel)),
       avatarUrl: channel.metadata?.avatar?.[0]?.url || '',
       bannerUrl: channel.metadata?.banner?.[0]?.url || '',
       latestVideos
