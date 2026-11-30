@@ -140,29 +140,43 @@ function parseCount(str) {
   return Math.round(n * mult);
 }
 
+// LockupView のメタデータ行を読む。行の形は場所・レスポンスで変わる。
+//   検索: 1行 [チャンネル名, 再生回数, 日付]
+//   関連動画: 2行 [チャンネル名] / [再生回数, 日付]
+//   チャンネル動画: 1行 [再生回数, 日付]（チャンネル名なし）
+// さらに Render の IP だとレスポンスが劣化し、行の区切りが変わったり
+// チャンネルへのリンク（browseId）が無くなったりする。そのため行の
+// 位置で決め打ちせず、全パートを走査して中身で分類する。
+//   日付: "17y ago" / "1y ago" / "2024"（4桁の年）/ "Streamed 2mo ago"
+//   再生回数: "1.8B" / "100K" / "165,094 views" / "161"
+//   チャンネル名: 上のどちらでもない最初のパート
+// チャンネル名の部分にリンクが付いていれば authorId も取る。
+// （リンクが無い時は名前だけ表示され、クリックはできない）
 function lockupMeta(item) {
   const rows = item.metadata?.metadata?.metadata_rows || [];
-  const partsOf = (i) => rows[i]?.metadata_parts || [];
   const t = (p) => textOf(p?.text);
-  // チャンネル名の部分にはチャンネルへのリンク（browseId）が付いている
   const browseIdOf = (p) =>
     p?.text?.endpoint?.payload?.browseId ||
     p?.text?.runs?.[0]?.endpoint?.payload?.browseId || '';
-  let author = '', authorId = '';
-  const p0 = partsOf(0)[0];
-  if (p0) {
-    const id = browseIdOf(p0);
-    if (id) { author = t(p0); authorId = id; }
-  }
-  // 再生回数・日付は最後の行の末尾2つ（行の形は場所で違う）
-  const last = partsOf(rows.length - 1);
-  let viewCount = 0, publishedText = '';
-  if (last.length >= 2) {
-    viewCount = parseCount(t(last[last.length - 2]));
-    publishedText = t(last[last.length - 1]);
-  } else if (last.length === 1) {
-    viewCount = parseCount(t(last[0]));
-  }
+  const isDate = (s) =>
+    /ago|年前|か月前|ヶ月前|週間前|日前|時間前|分前|秒前|Streamed|Premiered|^\d{4}$/.test(s || '');
+  const isViews = (s) =>
+    /^[\d,.]+ ?[KMB]? ?(views?)?$/i.test(s || '');
+  let author = '', authorId = '', viewCount = 0, publishedText = '';
+  rows.forEach((r) => {
+    (r.metadata_parts || []).forEach((p) => {
+      const s = t(p);
+      if (!s) return;
+      if (!publishedText && isDate(s)) {
+        publishedText = s;
+      } else if (!viewCount && isViews(s)) {
+        viewCount = parseCount(s);
+      } else if (!author && !isDate(s) && !isViews(s)) {
+        author = s;
+        authorId = browseIdOf(p);
+      }
+    });
+  });
   return { author, authorId, viewCount, publishedText };
 }
 
@@ -204,7 +218,7 @@ function mapSearchVideo(v) {
 }
 
 function findSubscribers(node, depth = 0) {
-  if (depth > 12 || !node || typeof node !== 'object') return '';
+  if (depth > 20 || !node || typeof node !== 'object') return '';
   if (Array.isArray(node)) {
     for (const v of node) {
       const r = findSubscribers(v, depth + 1);
@@ -302,9 +316,22 @@ app.get('/api/channel', async (req, res) => {
         return { ...item, author: title, authorId: id };
       });
 
+    // 登録者数：Render の IP だと getChannel の応答が劣化し、
+    // ヘッダーの登録者数テキストが無いことがある。その時は
+    // 最新動画の詳細（secondary_info.owner）から取る。
+    let subCount = parseCount(findSubscribers(channel));
+    if (!subCount && latestVideos.length > 0) {
+      try {
+        const info = await yt.getInfo(latestVideos[0].videoId);
+        subCount = parseCount(info.secondary_info?.owner?.subscriber_count?.text);
+      } catch (e) {
+        // 取れなければ 0 のまま（フロントは "--- 人" と出す）
+      }
+    }
+
     res.json({
       author: title,
-      subCount: parseCount(findSubscribers(channel)),
+      subCount,
       avatarUrl: channel.metadata?.avatar?.[0]?.url || '',
       bannerUrl: channel.metadata?.banner?.[0]?.url || '',
       latestVideos
