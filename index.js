@@ -41,6 +41,11 @@ import { Innertube, UniversalCache, Platform } from 'youtubei.js';
 //   android は POトークン不要で速く、ボット判定されたIPでも
 //   itag 18 が取れる。android でダメなら web（＋クッキー）に
 //   フォールバックする。詳細は README の「Androidクライアント」節。
+//
+// 2026-11-29 追加: WARP（Cloudflare）経由のプロキシに対応。
+//   YTDLP_PROXY_URL が設定されていれば yt-dlp に --proxy を渡す。
+//   Docker 版のエントリーポイントが WARP 起動後に設定する。
+//   無ければ直結（従来通り）。/health に warp の状態を出す。
 // ============================================================
 Platform.shim.eval = async (data) => {
   return new Function(data.output)();
@@ -57,6 +62,26 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LOCAL_BIN = path.join(__dirname, 'bin', 'yt-dlp');
 const YT_DLP = process.env.YT_DLP_PATH
   || (fs.existsSync(LOCAL_BIN) ? LOCAL_BIN : 'yt-dlp');
+
+// ---------- プロキシ（WARP など） ----------
+// YTDLP_PROXY_URL: yt-dlp に渡す --proxy の値（例: socks5h://127.0.0.1:1080）。
+// Docker 版のエントリーポイントが WARP 起動後に設定する。
+// 無ければ直結（従来通り）。認証情報を含む場合はログに出さない。
+const YTDLP_PROXY_URL = process.env.YTDLP_PROXY_URL || '';
+if (YTDLP_PROXY_URL) {
+  console.log('[yt-dlp] proxy:', YTDLP_PROXY_URL.replace(/:\/\/[^@]*@/, '://***@'));
+}
+
+// WARP 状態（エントリーポイントが WARP_STATUS_FILE に書く。無ければ既定値）
+let warpStatus = { enabled: false, proxyUp: false, exitIp: '', error: '' };
+try {
+  const warpStatusFile = process.env.WARP_STATUS_FILE || '/tmp/warp-status.json';
+  if (fs.existsSync(warpStatusFile)) {
+    warpStatus = { ...warpStatus, ...JSON.parse(fs.readFileSync(warpStatusFile, 'utf8')) };
+  }
+} catch (e) {
+  console.warn('[warp] status file unreadable:', e.message);
+}
 
 // ---------- クッキー ----------
 // YOUTUBE_COOKIES: Netscape 形式のクッキー全文を環境変数に入れる
@@ -291,6 +316,7 @@ async function getFormat18Url(videoId) {
     // player_skip との併用は itag 18 が出なくなるので使わない。
     '--retries', '2',
     '--socket-timeout', '15',
+    ...(YTDLP_PROXY_URL ? ['--proxy', YTDLP_PROXY_URL] : []),
     '-f', '18',
     '--get-url',
     url
@@ -383,6 +409,7 @@ app.get('/api/stream', async (req, res) => {
         reason: result.kind,
         elapsedMs,
         cookies: !!cookiesFile,
+        proxy: !!YTDLP_PROXY_URL,
         detail: result.stderr
       }
     };
@@ -402,6 +429,7 @@ app.get('/api/stream', async (req, res) => {
 app.get('/health', (req, res) => {
   res.json({
     ok: true, ready: !!yt, ytdlp: YT_DLP, cookies: !!cookiesFile, inFlight,
+    proxy: !!YTDLP_PROXY_URL, warp: warpStatus,
     cache: { entries: streamCache.size, hits: cacheHits, misses: cacheMisses, ttlMs: STREAM_CACHE_TTL_MS }
   });
 });

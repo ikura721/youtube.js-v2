@@ -95,6 +95,30 @@ videoId 単位でキャッシュする。同じ動画の2回目以降は yt-dlp 
 1回目 2.02秒 → 2回目 0.0015秒・`cached: true`。
 `/health` の cache は entries: 2, hits: 1, misses: 2 になった。
 
+## WARP版（Docker）（2026-11-29 追加）
+
+Render の共有IPが YouTube にボット判定される問題を、Cloudflare WARP
+（無料・カード不要）の出口IPで回避する版。`Dockerfile` +
+`render-entrypoint.sh` を追加し、既存の Node サービスとは**別サービス**
+として動かす。
+
+- **仕組み**：コンテナ起動時に `wgcf register --accept-tos` で WARP に
+  登録し、`wireproxy` の SOCKS5 プロキシ（`127.0.0.1:1080`）を立てる。
+  `/api/stream` は `YTDLP_PROXY_URL` が設定されていれば yt-dlp に
+  `--proxy socks5h://127.0.0.1:1080` を渡す。
+  WARP が使えない場合もアプリは起動する（プロキシ無し＝従来通り）。
+- **実測（2026-09、第三者）**：VPS 直結 0/12 → WARP 経由 11/12。
+  ただし Render の Docker で動くかは未検証で、デプロイ自体がテストになる。
+  起動ごとに再登録するので、出口IPはデプロイのたびに変わる可能性がある。
+- **確認**：`/health` に `warp: { enabled, proxyUp, exitIp, error }` が出る。
+  `proxyUp: true` なら WARP 経由で動いている。
+- **デプロイ**：既存の yldlp サービスはそのまま残す。WARP 版は
+  Render ダッシュボードから手動で作る（下の方法Cを参照）。
+  `YOUTUBE_COOKIES` は yldlp と同じ値を入れる。
+- **ローカルでの検証は不可**：このVMは egress プロキシ経由で、
+  `wgcf register` の独自 TLS ハンドシェイクが通らない。
+  そのため WARP の動作確認は Render 上でのみできる。
+
 ## Render へのデプロイ
 
 ### 方法A：Blueprint（render.yaml）
@@ -110,6 +134,18 @@ videoId 単位でキャッシュする。同じ動画の2回目以降は yt-dlp 
 - 環境変数：
   - `YT_DLP_PATH` = `./bin/yt-dlp`
   - `YOUTUBE_COOKIES` = クッキー全文（Secret。任意だが推奨）
+
+### 方法C：WARP 版（Docker、手動）
+
+1. PR をマージしてフォークを同期し、main に `Dockerfile` が入った状態にする。
+2. Render ダッシュボード → New → Web Service → Docker を選ぶ。
+3. 同じリポジトリ（フォーク）の main ブランチを選ぶ。
+   Dockerfile のパスは `./Dockerfile`、Plan は Free。
+4. 環境変数：`YOUTUBE_COOKIES`（yldlp と同じ値）、`WARP_ENABLE=true`。
+   `YT_DLP_PATH` は Dockerfile 内で `/app/bin/yt-dlp` に固定済み。
+5. デプロイ後、`/health` の `warp.proxyUp` が `true` か確認する。
+6. `/api/stream?id=4uPCwfHYAlk&debug=1` で 200 が返るか確認する。
+   （`availableFormats.proxy` が `true` なら WARP 経由）
 
 ## クッキーの用意の仕方
 
@@ -138,3 +174,5 @@ videoId 単位でキャッシュする。同じ動画の2回目以降は yt-dlp 
 - タイムアウトは 60秒（`YT_DLP_TIMEOUT_MS`）。
 - itag 18 が無い動画は 404 `no_format_18` になる。
   その場合は Invidious 経由（`gas-invidious/`）がフォールバック候補。
+- WARP 版は Render の Docker で UDP egress が通るか未検証。
+  `/health` の `warp.proxyUp` で確認すること。
