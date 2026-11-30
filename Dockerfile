@@ -7,8 +7,10 @@ FROM node:22-slim
 
 WORKDIR /app
 
+# yt-dlp は Python 製（zipapp）のため python3 が要る。
+# node:22-slim には入っていないのでここで入れる。
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends curl ca-certificates \
+  && apt-get install -y --no-install-recommends curl ca-certificates python3 \
   && rm -rf /var/lib/apt/lists/*
 
 # バイナリはバージョン固定で落とす（latest は挙動が変わるため）
