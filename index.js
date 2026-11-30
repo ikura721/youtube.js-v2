@@ -150,6 +150,30 @@ function lockupVideo(item, authorFallback) {
   };
 }
 
+// 検索結果1件を GAS へ返す形に変換する。変換できないものは null。
+//   Video / GridVideo: id・title を直接持つ
+//   LockupView: content_id・metadata.title に持つ（lockupVideo() を使う）
+//   ShortsLockupView など: id が表に出ていないので捨てる
+// （2026-11-30 実測: "Rick Astley" の初回73件のうち、Video 28＋GridVideo 10
+//  が直接読め、LockupView 10件は content_id 経由で読めた。Shorts 25件は捨てる）
+function mapSearchVideo(v) {
+  if (v.type === 'LockupView') {
+    if (!v.content_id) return null;
+    return lockupVideo(v, '');
+  }
+  const id = v.id || v.video_id;
+  if (!id) return null;
+  return {
+    videoId: id,
+    title: textOf(v.title),
+    author: v.author?.name || '不明',
+    authorId: v.author?.id || v.author?.channel_id || '',
+    viewCount: textOf(v.view_count) || textOf(v.short_view_count) || '0',
+    publishedText: textOf(v.published) || '',
+    thumbnail: v.thumbnails?.[0]?.url || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`
+  };
+}
+
 function findSubscribers(node, depth = 0) {
   if (depth > 12 || !node || typeof node !== 'object') return '';
   if (Array.isArray(node)) {
@@ -170,24 +194,37 @@ function findSubscribers(node, depth = 0) {
 }
 
 // ① 検索 API（youtubei.js 版と同じ）
+//   ?q=検索語&page=1..5（既定1）。page が2以上なら getContinuation() で
+//   続きのページを取る。ステートレスにするため毎回検索からやり直して
+//   必要な回数だけ続きを辿る（Render が寝ても壊れない。代わりに page が
+//   増えるほど 1.4秒＋0.8秒×(page-1) かかる）。
+//   返す形: { videos: [...], page, hasMore }（2026-11-30 変更。以前は配列だけ）
+//   空枠（id の無いもの）は返さない。同じ videoId は1回だけ返す。
 app.get('/api/search', async (req, res) => {
   try {
     const query = req.query.q;
     if (!query) return res.status(400).json({ error: '検索語がありません' });
     if (!yt) return res.status(503).json({ error: '初期化中です' });
+    const page = Math.min(Math.max(parseInt(req.query.page, 10) || 1, 1), 5);
 
-    const search = await yt.search(query);
-    const videos = search.videos.map((v) => ({
-      videoId: v.id || v.video_id || '',
-      title: textOf(v.title),
-      author: v.author?.name || '不明',
-      authorId: v.author?.id || v.author?.channel_id || '',
-      viewCount: textOf(v.view_count) || textOf(v.short_view_count) || '0',
-      publishedText: textOf(v.published) || '',
-      thumbnail: v.thumbnails?.[0]?.url || `https://i.ytimg.com/vi/${v.id || v.video_id}/hqdefault.jpg`
-    }));
+    let search = await yt.search(query);
+    for (let i = 1; i < page; i++) {
+      if (!search.has_continuation) {
+        return res.json({ videos: [], page, hasMore: false });
+      }
+      search = await search.getContinuation();
+    }
 
-    res.json(videos);
+    const seen = new Set();
+    const videos = [];
+    for (const v of search.videos) {
+      const item = mapSearchVideo(v);
+      if (!item || seen.has(item.videoId)) continue;
+      seen.add(item.videoId);
+      videos.push(item);
+    }
+
+    res.json({ videos, page, hasMore: !!search.has_continuation });
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: '検索エラー' });
